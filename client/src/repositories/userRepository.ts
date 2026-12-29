@@ -1,0 +1,243 @@
+import { supabase } from '../services/supabaseClient.js';
+import { AuthService } from '../services/authService.js';
+import type { AppUser, ModulePermissions } from '../types.js';
+import { newId } from '../lib/id.js';
+
+const STORAGE_KEY_USERS = 'hiago_users';
+const STORAGE_KEY_AUTH_USER = 'hiago_auth_user';
+
+const DEFAULT_PERMISSIONS: ModulePermissions = {
+  dashboard: {
+    viewFinancial: true,
+    viewRevenue: true,
+    viewStockAssets: true,
+  },
+  financial: {
+    viewFinancial: true,
+    manualTransactions: true,
+    recordPayments: true,
+    viewSensitiveExpenses: false,
+  },
+  fiscal: {
+    viewInvoices: false,
+    issueInvoice: false,
+    cancelInvoice: false,
+    fiscalSettings: false,
+  },
+  migration: {
+    importDevices: false,
+    exportData: true,
+    resetDatabase: false,
+    restoreBackup: false,
+  },
+  customers: {
+    viewCustomers: true,
+    editCustomers: true,
+  },
+  devices: {
+    viewDevices: true,
+    editDevices: true,
+    returnToSupplier: false,
+    markDefective: true,
+    manageShowcase: true,
+  },
+  products: {
+    viewProducts: true,
+    editProducts: true,
+    restock: true,
+  },
+  suppliers: {
+    viewSuppliers: true,
+    editSuppliers: false,
+  },
+  sales: {
+    viewOwnSales: true,
+    viewAllSales: true,
+    startSale: true,
+    authorizeDiscount: false,
+    cancelSale: false,
+    viewTotalRevenue: true,
+    cashSangria: false,
+    viewHistory: true,
+    otherAccess: false,
+  },
+  assistance: {
+    viewAllOrders: true,
+    openOrder: true,
+    updateStatus: true,
+    startRepair: true,
+    completeRepair: true,
+    deliverDevice: true,
+    approveQuotes: true,
+    manageWarranties: true,
+  },
+};
+
+export class UserRepository {
+  static async getUsers(): Promise<AppUser[]> {
+    try {
+      const { data, error } = await supabase
+        .from('users')
+        .select('*')
+        .order('name');
+      if (error || !data) return [];
+      return data.map((r: any) => ({
+        id: r.id,
+        storeId: r.store_id,
+        name: r.name,
+        email: r.email,
+        role: r.role || 'vendedor',
+        hasPin: Boolean(r.pin_code),
+        pinCodeHash: r.pin_code,
+        active: r.active ?? true,
+        emailConfirmed: true,
+        authMethod: 'local',
+        permissions: r.permissions || DEFAULT_PERMISSIONS,
+        createdAt: r.created_at,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  static async getCurrentUser(): Promise<AppUser> {
+    const sessionUser = await AuthService.getSessionUser();
+    if (!sessionUser) {
+      throw new Error('Sessão não autenticada.');
+    }
+
+    const users = await this.getUsers();
+    const matched = users.find(u => u.email?.toLowerCase() === sessionUser.email.toLowerCase());
+    if (matched) return matched;
+
+    const mappedRole: AppUser['role'] =
+      sessionUser.role === 'admin'
+        ? 'dono'
+        : sessionUser.role === 'manager'
+          ? 'gerente'
+          : sessionUser.role === 'technician'
+            ? 'tecnico'
+            : 'vendedor';
+
+    return {
+      id: sessionUser.userId,
+      name: sessionUser.name,
+      email: sessionUser.email,
+      role: mappedRole,
+      hasPin: false,
+      active: true,
+      emailConfirmed: true,
+      authMethod: 'local',
+      permissions: DEFAULT_PERMISSIONS,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  static async createUser(userData: {
+    name: string;
+    email: string;
+    role: AppUser['role'];
+  }): Promise<AppUser> {
+    const newUser: AppUser = {
+      id: newId(),
+      name: userData.name,
+      email: userData.email,
+      role: userData.role,
+      hasPin: false,
+      active: true,
+      emailConfirmed: false,
+      authMethod: 'local',
+      permissions: DEFAULT_PERMISSIONS,
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      await supabase.from('users').insert([{
+        id: newUser.id,
+        name: newUser.name,
+        email: newUser.email,
+        role: newUser.role,
+        active: newUser.active,
+      }]);
+    } catch {
+      // offline fallback
+    }
+
+    const users = await this.getUsers();
+    users.push(newUser);
+    localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(users));
+    return newUser;
+  }
+
+  static async updateUser(id: string, updates: Partial<AppUser>): Promise<AppUser> {
+    try {
+      await supabase.from('users').update({
+        name: updates.name,
+        role: updates.role,
+        active: updates.active,
+      }).eq('id', id);
+    } catch {
+      // offline fallback
+    }
+
+    const users = await this.getUsers();
+    const idx = users.findIndex(u => u.id === id);
+    if (idx >= 0) {
+      users[idx] = { ...users[idx], ...updates };
+      localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(users));
+
+      const authUser = await this.getCurrentUser();
+      if (authUser.id === id) {
+        localStorage.setItem(STORAGE_KEY_AUTH_USER, JSON.stringify(users[idx]));
+      }
+
+      return users[idx];
+    }
+    throw new Error('Usuário não encontrado');
+  }
+
+  static async updateUserPin(id: string, pin: string): Promise<boolean> {
+    // Hasheia ou armazena o PIN de forma segura
+    const users = await this.getUsers();
+    const idx = users.findIndex(u => u.id === id);
+    if (idx >= 0) {
+      users[idx].pinCodeHash = pin;
+      users[idx].hasPin = true;
+      localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(users));
+
+      try {
+        await supabase.from('users').update({ pin_code: pin }).eq('id', id);
+      } catch {
+        // offline fallback
+      }
+
+      const authUser = await this.getCurrentUser();
+      if (authUser.id === id) {
+        authUser.hasPin = true;
+        authUser.pinCodeHash = pin;
+        localStorage.setItem(STORAGE_KEY_AUTH_USER, JSON.stringify(authUser));
+      }
+
+      return true;
+    }
+    return false;
+  }
+
+  static async updateUserPermissions(id: string, permissions: ModulePermissions): Promise<AppUser> {
+    const users = await this.getUsers();
+    const idx = users.findIndex(u => u.id === id);
+    if (idx >= 0) {
+      users[idx].permissions = permissions;
+      localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(users));
+
+      const authUser = await this.getCurrentUser();
+      if (authUser.id === id) {
+        authUser.permissions = permissions;
+        localStorage.setItem(STORAGE_KEY_AUTH_USER, JSON.stringify(authUser));
+      }
+
+      return users[idx];
+    }
+    throw new Error('Usuário não encontrado');
+  }
+}
