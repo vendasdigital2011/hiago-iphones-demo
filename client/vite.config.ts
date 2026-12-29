@@ -5,9 +5,6 @@ export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
   plugins: [react()],
   envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
-  build: {
-    cssMinify: 'esbuild',
-  },
   server: {
     port: 5173,
     proxy: {
